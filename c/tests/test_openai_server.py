@@ -2930,6 +2930,64 @@ class EngineLivenessTest(unittest.TestCase):
         self.assertIsNotNone(engine.dispatcher_error)
         self.assertIsNone(engine.engine_exit)
 
+    def test_a_restarted_engine_still_reports_its_death_to_logs(self):
+        """serve() wires EVERY engine it starts to /logs: the first one, and each one
+        upstream's keep_engine (#2290) starts after a death. Wired onto the first
+        engine alone, the ring named the first death and was silent about every
+        later one. Drives the real serve() and the real keep_engine, so the wiring
+        itself is what is pinned, not a helper beside it."""
+        engines, seen = [], {}
+
+        def make_engine(*_args, **_kwargs):
+            engine = _DeadableEngine(f"engine-{len(engines)}")
+            engine.vision = None
+            engines.append(engine)
+            return engine
+
+        def report_death(engine, reason):          # what Engine._dispatch_stdout does
+            callback = getattr(engine, "on_engine_exit", None)
+            if callback is not None:
+                callback(reason)
+
+        class Server(APIServer):
+            def __init__(inner, _address, *args, **kwargs):
+                super().__init__(("127.0.0.1", 0), *args, **kwargs)
+
+            def serve_forever(inner, *_args, **_kwargs):
+                report_death(engines[0], "killed by SIGKILL")
+                engines[0].alive = False            # keep_engine starts the next one
+                deadline = time.monotonic() + 5
+                while not (len(engines) > 1 and inner.engine is engines[1]):
+                    if time.monotonic() > deadline:
+                        seen["error"] = "keep_engine did not start a second engine"
+                        return
+                    time.sleep(0.01)
+                report_death(engines[1], "exit code 3")
+                seen["lines"] = [line["text"] for line in inner.logs.since(0)[0]
+                                 if line["kind"] == "engine"]
+
+        keep_engine = openai_server.keep_engine
+        signals = openai_server.signal
+        sigbreak = getattr(signals, "SIGBREAK", None)   # serve() takes it on Windows
+        if sigbreak is not None:
+            self.addCleanup(signals.signal, sigbreak, signals.getsignal(sigbreak))
+        with patch("openai_server.ARCH", openai_server.ARCH), \
+             patch("openai_server.CHAT_FLAVOR", openai_server.CHAT_FLAVOR), \
+             patch("openai_server.Engine", side_effect=make_engine), \
+             patch("openai_server.resolve_model") as resolve, \
+             patch("openai_server.default_engine", return_value="colibri"), \
+             patch("openai_server.detect_chat_flavor", return_value=None), \
+             patch("openai_server.APIServer", Server), \
+             patch("openai_server.keep_engine",
+                   lambda server, start, stopping: keep_engine(
+                       server, start, stopping, 0.01, (0.01, 0.02), 0.01)), \
+             patch("sys.stderr", new_callable=io.StringIO):
+            resolve.return_value.descriptor = openai_server.family_by_id("glm53")
+            openai_server.serve("model", "127.0.0.1", 8000, "id", "secret")
+        self.assertIsNone(seen.get("error"))
+        self.assertEqual(seen.get("lines"), ["engine exited: killed by SIGKILL",
+                                             "engine exited: exit code 3"])
+
 
 def _capture_frames(body, path="/v1/completions"):
     """Sends `body` to `path` against a FakeProcess-backed Engine/APIServer

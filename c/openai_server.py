@@ -7475,6 +7475,14 @@ def _engine_exit_reason(rc):
         return f"exit code {rc}"
     return "exited cleanly"
 
+def log_engine_exit(server, engine):
+    """Wire `engine` to say why it died in the server's /logs ring, next to the
+    requests it took with it (Engine._dispatch_stdout calls on_engine_exit with the
+    decoded reason). Returns the engine, so a starter can be wrapped with it."""
+    engine.on_engine_exit = lambda reason: server.logs.append(
+        f"engine exited: {reason}", kind="engine")
+    return engine
+
 def _write_all(stream, data, frame):
     """Write every byte of `data` to `stream`, looping on short writes.
 
@@ -11432,8 +11440,11 @@ def serve(model, host="127.0.0.1", port=8000, model_id=None, api_key=None,
                       file=sys.stderr)
                 sys.exit(1)
         server.engine = runtime
-        runtime.on_engine_exit = lambda reason: server.logs.append(
-            f"engine exited: {reason}", kind="engine")
+        # /logs names every engine death: this engine's, and each one keep_engine starts
+        # in its place. keep_engine calls start_engine again for a dead engine (#2290);
+        # wired onto the first engine alone, a restarted one died without a line.
+        log_engine_exit(server, runtime)
+        start_engine = lambda start=start_engine: log_engine_exit(server, start())
         server.context_limit = getattr(runtime, "context_limit", None)
         if not max_tokens:   # the engine resolved it: the context it holds
             server.max_tokens = getattr(runtime, "max_tokens", None) or 1024
