@@ -4031,6 +4031,36 @@ class HTTPTest(unittest.TestCase):
         with urlopen(self.base + "/logs", timeout=2) as response:
             self.assertEqual(json.load(response), {"lines": [], "next": 0})
 
+    def test_power_coexists_with_logs_and_stats(self):
+        """Upstream's /power (v2.2.0) sits beside the fork's /logs and /v1/stats
+        (#50404) ahead of require_auth(). The merge that brought /power in
+        conflicted on exactly these routes: each must still answer its own shape,
+        to a keyed caller and to an anonymous one, none shadowing another."""
+        reading = {"available": True, "watts": 12.5, "devices": []}
+        with patch("openai_server.power.reading", return_value=reading) as meter:
+            with self.request("/power") as response:
+                self.assertEqual(json.load(response), reading)
+            with self.request("/logs") as response:
+                logs = json.load(response)
+            with self.request("/v1/stats") as response:
+                stats = json.load(response)
+            # Anonymous: the same three paths answer 200 with their empty shapes
+            # (a 401 here would mean a route fell through to require_auth()).
+            with urlopen(self.base + "/power", timeout=2) as response:
+                self.assertEqual(json.load(response),
+                                 {"available": False, "reason": "unauthorized"})
+            with urlopen(self.base + "/logs", timeout=2) as response:
+                self.assertEqual(json.load(response), {"lines": [], "next": 0})
+            with urlopen(self.base + "/v1/stats", timeout=2) as response:
+                anonymous = json.load(response)
+        meter.assert_called_once()          # the anonymous /power started no meters
+        self.assertEqual(set(logs), {"lines", "next"})
+        self.assertEqual(stats["model"], "test-model")
+        for payload in (stats, anonymous):
+            self.assertLessEqual({"model", "uptime_s", "throughput", "prefill", "tokens",
+                                  "requests"}, set(payload))
+        self.assertIsNone(anonymous["model"])
+
     def test_browser_preflight(self):
         request = Request(self.base + "/v1/chat/completions", method="OPTIONS", headers={
             "Origin": "http://localhost:5173",
